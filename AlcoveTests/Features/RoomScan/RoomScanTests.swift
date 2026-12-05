@@ -214,4 +214,133 @@ struct RoomScanTests {
         #expect(names.contains("Coffee Table"))
         #expect(names.contains("Bookshelf"))
     }
+
+    @Test func mapperPreservesAllNativeScannedObjectsIncludingLShapedTablesAndTuckedChairs() {
+        let walls = [
+            ScannedWallPayload(position: [0, 1.3, -2.0], dimensions: [5.0, 2.6, 0.1], rotationYaw: 0),
+            ScannedWallPayload(position: [0, 1.3, 2.0], dimensions: [5.0, 2.6, 0.1], rotationYaw: .pi),
+            ScannedWallPayload(position: [2.5, 1.3, 0], dimensions: [4.0, 2.6, 0.1], rotationYaw: .pi / 2),
+            ScannedWallPayload(position: [-2.5, 1.3, 0], dimensions: [4.0, 2.6, 0.1], rotationYaw: -.pi / 2)
+        ]
+        // RoomPlan objects are mapped 1:1 (L-shaped tables, overlapping tucked chair, and low-confidence storage).
+        let objects = [
+            ScannedObjectPayload(rawCategory: "table", position: [-1.0, 0.38, -1.4], dimensions: [1.6, 0.76, 0.75], rotationYaw: 0, confidence: .high),
+            ScannedObjectPayload(rawCategory: "table", position: [-1.55, 0.38, -0.5], dimensions: [0.75, 0.76, 1.4], rotationYaw: 0, confidence: .high),
+            ScannedObjectPayload(rawCategory: "chair", position: [-1.0, 0.45, -1.2], dimensions: [0.6, 0.9, 0.6], rotationYaw: 0, confidence: .low),
+            ScannedObjectPayload(rawCategory: "storage", position: [1.6, 0.42, 1.4], dimensions: [1.2, 0.84, 0.5], rotationYaw: .pi, confidence: .low)
+        ]
+        let payload = CapturedRoomPayload(
+            roomLength: 4.0, roomWidth: 5.0, roomHeight: 2.6, floorLevel: 0.0,
+            walls: walls, openings: [], objects: objects
+        )
+
+        let room = RoomCaptureMapper().mapToRoom(payload: payload, roomName: "Native L-Shaped Scan")
+        let items = room.workingLayout?.furnitures ?? []
+        #expect(items.count == 4)
+        #expect(items.filter { $0.category == .table }.count == 2)
+        #expect(items.filter { $0.category == .seating }.count == 1)
+        #expect(items.contains { $0.name == "Low Dresser" })
+    }
+
+    @Test func scannedShellCutsWallOpeningsAndBuildsDetailedWindowAndDoor() {
+        let backWallID = UUID()
+        let walls = [
+            ScannedWallPayload(id: backWallID, position: [0, 1.3, -2.0], dimensions: [4.5, 2.6, 0.1], rotationYaw: 0),
+            ScannedWallPayload(position: [0, 1.3, 2.0], dimensions: [4.5, 2.6, 0.1], rotationYaw: .pi),
+            ScannedWallPayload(position: [2.25, 1.3, 0], dimensions: [4.0, 2.6, 0.1], rotationYaw: .pi / 2),
+            ScannedWallPayload(position: [-2.25, 1.3, 0], dimensions: [4.0, 2.6, 0.1], rotationYaw: -.pi / 2)
+        ]
+        let openings = [
+            ScannedOpeningPayload(type: "window", position: [0.0, 1.4, -2.0], dimensions: [1.5, 1.1, 0.1], rotationYaw: 0, parentWallID: backWallID),
+            ScannedOpeningPayload(type: "door", position: [-0.8, 1.05, 2.0], dimensions: [0.9, 2.1, 0.1], rotationYaw: .pi, parentWallID: nil)
+        ]
+        let payload = CapturedRoomPayload(
+            roomLength: 4.0, roomWidth: 4.5, roomHeight: 2.6, floorLevel: 0.0,
+            walls: walls, openings: openings, objects: []
+        )
+
+        let room = RoomCaptureMapper().mapToRoom(payload: payload, roomName: "Opening Test Room")
+        let shell = ProceduralRoomShellBuilder.buildShell(for: room)
+
+        let backGroup = shell.findEntity(named: "BackWallGroup")
+        let frontGroup = shell.findEntity(named: "FrontWallGroup")
+        let windowEntity = backGroup?.findEntity(named: "ScannedWindow")
+        let doorEntity = frontGroup?.findEntity(named: "ScannedDoor")
+
+        #expect(windowEntity != nil)
+        #expect((windowEntity?.children.count ?? 0) >= 7)
+        #expect(windowEntity?.findEntity(named: "WindowGlass") != nil)
+
+        #expect(doorEntity != nil)
+        #expect((doorEntity?.children.count ?? 0) >= 10)
+
+        let backWallSeg = backGroup?.findEntity(named: "WallSegment")
+        let backStrips = backWallSeg?.children.filter { $0.name == "DrywallStrip" } ?? []
+        #expect(backStrips.count == 4) // Left, sill, header, right -> true window cutout
+
+        let frontWallSeg = frontGroup?.findEntity(named: "WallSegment")
+        let frontStrips = frontWallSeg?.children.filter { $0.name == "DrywallStrip" } ?? []
+        #expect(frontStrips.count == 3) // Left, header, right -> true door cutout
+    }
+
+    @Test func rightWallWindowMismatchedParentAndSwungOpenDoorStillCutHostWall() {
+        let frontWallID = UUID()
+        let walls = [
+            ScannedWallPayload(id: UUID(), position: [0, 1.3, -2.0], dimensions: [4.5, 2.6, 0.1], rotationYaw: 0),
+            ScannedWallPayload(id: frontWallID, position: [0, 1.3, 2.0], dimensions: [4.5, 2.6, 0.1], rotationYaw: .pi),
+            ScannedWallPayload(id: UUID(), position: [2.25, 1.3, 0], dimensions: [4.0, 2.6, 0.1], rotationYaw: .pi / 2),
+            ScannedWallPayload(id: UUID(), position: [-2.25, 1.3, 0], dimensions: [4.0, 2.6, 0.1], rotationYaw: -.pi / 2)
+        ]
+        // 1. Window on the Right Wall carrying a bogus/mismatched parentWallID (frontWallID)
+        // 2. Swung-open sliding/balcony door on Right Wall rotated ~60 deg off wall orientation
+        let openings = [
+            ScannedOpeningPayload(type: "window", position: [2.25, 1.4, -0.9], dimensions: [1.1, 1.1, 0.1], rotationYaw: .pi / 2, parentWallID: frontWallID),
+            ScannedOpeningPayload(type: "door", position: [2.25, 1.05, 0.9], dimensions: [0.95, 2.1, 0.1], rotationYaw: .pi / 2 + 1.05, parentWallID: nil)
+        ]
+        let payload = CapturedRoomPayload(
+            roomLength: 4.0, roomWidth: 4.5, roomHeight: 2.6, floorLevel: 0.0,
+            walls: walls, openings: openings, objects: []
+        )
+
+        let room = RoomCaptureMapper().mapToRoom(payload: payload, roomName: "Right Wall Openings")
+        let shell = ProceduralRoomShellBuilder.buildShell(for: room)
+
+        let rightGroup = shell.findEntity(named: "RightWallGroup")
+        let frontGroup = shell.findEntity(named: "FrontWallGroup")
+        let rightWallSeg = rightGroup?.findEntity(named: "WallSegment")
+
+        #expect(rightGroup?.findEntity(named: "ScannedWindow") != nil)
+        #expect(rightGroup?.findEntity(named: "ScannedDoor") != nil)
+        #expect(frontGroup?.findEntity(named: "ScannedDoor") == nil)
+        #expect((rightWallSeg?.children.filter { $0.name == "DrywallStrip" }.count ?? 0) >= 4)
+    }
+
+    @Test func wideScannedDoorBuildsSlidingGlassDoorWhileStandardDoorBuildsPaneledDoor() {
+        let walls = [
+            ScannedWallPayload(position: [0, 1.3, -2.0], dimensions: [4.5, 2.6, 0.1], rotationYaw: 0),
+            ScannedWallPayload(position: [0, 1.3, 2.0], dimensions: [4.5, 2.6, 0.1], rotationYaw: .pi),
+            ScannedWallPayload(position: [2.25, 1.3, 0], dimensions: [4.0, 2.6, 0.1], rotationYaw: .pi / 2),
+            ScannedWallPayload(position: [-2.25, 1.3, 0], dimensions: [4.0, 2.6, 0.1], rotationYaw: -.pi / 2)
+        ]
+        let openings = [
+            ScannedOpeningPayload(type: "door", position: [2.25, 1.15, 0.0], dimensions: [1.55, 2.3, 0.1], rotationYaw: .pi / 2),
+            ScannedOpeningPayload(type: "door", position: [0.0, 1.05, 2.0], dimensions: [0.90, 2.1, 0.1], rotationYaw: .pi)
+        ]
+        let payload = CapturedRoomPayload(
+            roomLength: 4.0, roomWidth: 4.5, roomHeight: 2.6, floorLevel: 0.0,
+            walls: walls, openings: openings, objects: []
+        )
+
+        let room = RoomCaptureMapper().mapToRoom(payload: payload, roomName: "Balcony Door Room")
+        let shell = ProceduralRoomShellBuilder.buildShell(for: room)
+
+        let rightGroup = shell.findEntity(named: "RightWallGroup")
+        let frontGroup = shell.findEntity(named: "FrontWallGroup")
+        let slidingDoor = rightGroup?.findEntity(named: "ScannedSlidingGlassDoor")
+
+        #expect(slidingDoor != nil)
+        #expect(slidingDoor?.findEntity(named: "SlidingDoorGlass") != nil)
+        #expect(rightGroup?.findEntity(named: "ScannedDoor") == nil)
+        #expect(frontGroup?.findEntity(named: "ScannedDoor") != nil)
+    }
 }

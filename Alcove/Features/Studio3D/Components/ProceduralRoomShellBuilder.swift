@@ -118,6 +118,8 @@ public struct ProceduralRoomShellBuilder {
             roughness: 0.25,
             isMetallic: false
         )
+        let baseboardH: Float = 0.08
+        let baseboardThickness: Float = 0.015
 
         let backGroup = Entity()
         backGroup.name = "BackWallGroup"
@@ -128,7 +130,107 @@ public struct ProceduralRoomShellBuilder {
         let rightGroup = Entity()
         rightGroup.name = "RightWallGroup"
 
-        for segment in snapshot.wallSegments {
+        struct WallOpeningCutout {
+            let xMin: Float
+            let xMax: Float
+            let yMin: Float
+            let yMax: Float
+            let type: String
+        }
+
+        // Match each opening to its host wall (by parentWallID first, then aligned wall, then nearest wall fallback)
+        var openingsByWall: [Int: [WallOpeningCutout]] = [:]
+        var orphanOpenings: [RoomPlanSnapshot.OpeningSegment] = []
+
+        func cutoutCandidate(
+            for opening: RoomPlanSnapshot.OpeningSegment,
+            wallIndex: Int,
+            requireAlignment: Bool,
+            maxPerpDist: Float
+        ) -> (cutout: WallOpeningCutout, perpDist: Float)? {
+            let seg = snapshot.wallSegments[wallIndex]
+            let dx = seg.endX - seg.startX
+            let dz = seg.endZ - seg.startZ
+            let segLength = hypot(dx, dz)
+            guard segLength > 0.1 else { return nil }
+
+            let wallAngle = -atan2(dz, dx)
+            if requireAlignment, abs(cos(opening.yaw - wallAngle)) < 0.55 {
+                return nil
+            }
+
+            let dirX = dx / segLength
+            let dirZ = dz / segLength
+            let normX = -dirZ
+            let normZ = dirX
+            let deltaX = opening.centerX - seg.startX
+            let deltaZ = opening.centerZ - seg.startZ
+            let u = deltaX * dirX + deltaZ * dirZ
+            let perp = abs(deltaX * normX + deltaZ * normZ)
+            let halfOpenW = opening.width / 2.0
+
+            guard u >= -halfOpenW - 0.15,
+                  u <= segLength + halfOpenW + 0.15,
+                  perp <= maxPerpDist else {
+                return nil
+            }
+
+            let localCenterX = u - segLength / 2.0
+            let xMin = max(-segLength / 2.0 + 0.02, localCenterX - halfOpenW)
+            let xMax = min(segLength / 2.0 - 0.02, localCenterX + halfOpenW)
+            guard xMax - xMin >= 0.18 else { return nil }
+
+            let segH = max(Float(height), seg.height)
+            let snapFloor = (opening.type == "door" || opening.type == "opening") && opening.bottomY < 0.15
+            let rawYMin: Float = snapFloor ? 0.0 : max(0.0, opening.bottomY)
+            let yMin = min(rawYMin, max(0.0, segH - 0.25))
+            let yMax = min(segH - 0.04, max(yMin + 0.20, rawYMin + opening.height))
+
+            return (
+                WallOpeningCutout(xMin: xMin, xMax: xMax, yMin: yMin, yMax: yMax, type: opening.type),
+                perp
+            )
+        }
+
+        for opening in snapshot.openings {
+            var matched: (wallIdx: Int, cutout: WallOpeningCutout)?
+
+            if let parentID = opening.parentWallID,
+               let idIdx = snapshot.wallSegments.firstIndex(where: { $0.id == parentID }),
+               let hit = cutoutCandidate(for: opening, wallIndex: idIdx, requireAlignment: false, maxPerpDist: 0.65) {
+                matched = (idIdx, hit.cutout)
+            }
+
+            if matched == nil {
+                var bestPerp: Float = 0.60
+                for idx in snapshot.wallSegments.indices {
+                    if let hit = cutoutCandidate(for: opening, wallIndex: idx, requireAlignment: true, maxPerpDist: bestPerp),
+                       hit.perpDist <= bestPerp {
+                        bestPerp = hit.perpDist
+                        matched = (idx, hit.cutout)
+                    }
+                }
+            }
+
+            if matched == nil {
+                var bestPerp: Float = 0.65
+                for idx in snapshot.wallSegments.indices {
+                    if let hit = cutoutCandidate(for: opening, wallIndex: idx, requireAlignment: false, maxPerpDist: bestPerp),
+                       hit.perpDist <= bestPerp {
+                        bestPerp = hit.perpDist
+                        matched = (idx, hit.cutout)
+                    }
+                }
+            }
+
+            if let matched {
+                openingsByWall[matched.wallIdx, default: []].append(matched.cutout)
+            } else {
+                orphanOpenings.append(opening)
+            }
+        }
+
+        for (wallIdx, segment) in snapshot.wallSegments.enumerated() {
             let dx = segment.endX - segment.startX
             let dz = segment.endZ - segment.startZ
             let segLength = hypot(dx, dz)
@@ -139,31 +241,89 @@ public struct ProceduralRoomShellBuilder {
             let segH = max(Float(height), segment.height)
             let angle = -atan2(dz, dx)
 
+            // Offset wall thickness outward so the inner wall surface matches RoomPlan's scanned interior boundary.
+            let localZWorld = SIMD2<Float>(-dz / segLength, dx / segLength)
+            let toCenter = SIMD2<Float>(centerX - midX, centerZ - midZ)
+            let inwardSign: Float = simd_dot(localZWorld, toCenter) >= 0 ? 1.0 : -1.0
+            let wallOffsetZ = -inwardSign * (wallThickness / 2.0)
+            let baseboardZ = inwardSign * (baseboardThickness / 2.0)
+
             let wallContainer = Entity()
+            wallContainer.name = "WallSegment"
             wallContainer.position = SIMD3<Float>(midX, 0, midZ)
             wallContainer.orientation = simd_quatf(angle: angle, axis: SIMD3<Float>(0, 1, 0))
 
-            let wallMesh = MeshResource.generateBox(size: SIMD3<Float>(segLength, segH, wallThickness))
-            let wallEntity = ModelEntity(mesh: wallMesh, materials: [wallMaterial])
-            wallEntity.position = SIMD3<Float>(0, segH / 2.0, 0)
-            wallContainer.addChild(wallEntity)
+            func addDrywallPiece(xMin: Float, xMax: Float, yMin: Float, yMax: Float, includeBaseboard: Bool) {
+                let w = xMax - xMin
+                let h = yMax - yMin
+                guard w > 0.015, h > 0.015 else { return }
+                let cx = (xMin + xMax) / 2.0
+                let cy = (yMin + yMax) / 2.0
+                let wallMesh = MeshResource.generateBox(size: SIMD3<Float>(w, h, wallThickness))
+                let wallEntity = ModelEntity(mesh: wallMesh, materials: [wallMaterial])
+                wallEntity.name = "DrywallStrip"
+                wallEntity.position = SIMD3<Float>(cx, cy, wallOffsetZ)
+                wallContainer.addChild(wallEntity)
 
-            let baseboardMesh = MeshResource.generateBox(size: SIMD3<Float>(segLength, 0.08, wallThickness + 0.016))
-            let baseboard = ModelEntity(mesh: baseboardMesh, materials: [trimMaterial])
-            baseboard.position = SIMD3<Float>(0, 0.04, 0)
-            wallContainer.addChild(baseboard)
+                if includeBaseboard && yMin < 0.02 && h >= baseboardH {
+                    let baseboardMesh = MeshResource.generateBox(size: SIMD3<Float>(w, baseboardH, baseboardThickness))
+                    let baseboard = ModelEntity(mesh: baseboardMesh, materials: [trimMaterial])
+                    baseboard.position = SIMD3<Float>(cx, baseboardH / 2.0, baseboardZ)
+                    wallContainer.addChild(baseboard)
+                }
+            }
 
-            // Assign to cardinal cutaway group based on vector from room center to wall midpoint
+            let halfLen = segLength / 2.0
+            let rawCutouts = (openingsByWall[wallIdx] ?? []).sorted { $0.xMin < $1.xMin }
+            var cursorX = -halfLen
+
+            for cutout in rawCutouts {
+                let cxMin = max(cutout.xMin, cursorX)
+                let cxMax = min(cutout.xMax, halfLen)
+                guard cxMax - cxMin >= 0.16 else { continue }
+
+                if cxMin - cursorX > 0.015 {
+                    addDrywallPiece(xMin: cursorX, xMax: cxMin, yMin: 0.0, yMax: segH, includeBaseboard: true)
+                }
+                if cutout.yMin > 0.015 {
+                    addDrywallPiece(xMin: cxMin, xMax: cxMax, yMin: 0.0, yMax: cutout.yMin, includeBaseboard: true)
+                }
+                if segH - cutout.yMax > 0.015 {
+                    addDrywallPiece(xMin: cxMin, xMax: cxMax, yMin: cutout.yMax, yMax: segH, includeBaseboard: false)
+                }
+
+                let openW = cxMax - cxMin
+                let openH = cutout.yMax - cutout.yMin
+                let openCenterX = (cxMin + cxMax) / 2.0
+                let openCenterY = (cutout.yMin + cutout.yMax) / 2.0
+                let openingEntity = buildDetailedOpeningEntity(
+                    type: cutout.type,
+                    width: openW,
+                    height: openH,
+                    wallThickness: wallThickness,
+                    inwardSign: inwardSign
+                )
+                openingEntity.position = SIMD3<Float>(openCenterX, openCenterY, wallOffsetZ)
+                wallContainer.addChild(openingEntity)
+
+                cursorX = cxMax
+            }
+
+            if halfLen - cursorX > 0.015 {
+                addDrywallPiece(xMin: cursorX, xMax: halfLen, yMin: 0.0, yMax: segH, includeBaseboard: true)
+            }
+
+            // Assign to cardinal cutaway group by dominant wall orientation so L-shaped/corner walls cut away reliably.
             let relX = midX - centerX
             let relZ = midZ - centerZ
-            if abs(relZ) >= abs(relX) {
-                if relZ < 0 {
+            if abs(dx) >= abs(dz) {
+                if relZ <= 0 {
                     backGroup.addChild(wallContainer)
                 } else {
                     frontGroup.addChild(wallContainer)
                 }
             } else {
-                if relX < 0 {
+                if relX <= 0 {
                     leftGroup.addChild(wallContainer)
                 } else {
                     rightGroup.addChild(wallContainer)
@@ -171,44 +331,27 @@ public struct ProceduralRoomShellBuilder {
             }
         }
 
-        // Add subtle visual markers for real scanned doors/windows (no forced fake openings)
-        var glassMaterial = PhysicallyBasedMaterial()
-        glassMaterial.baseColor.tint = UIColor(red: 0.78, green: 0.88, blue: 0.96, alpha: 0.45)
-        glassMaterial.roughness = PhysicallyBasedMaterial.Roughness(floatLiteral: 0.1)
-        glassMaterial.blending = .transparent(opacity: .init(floatLiteral: 0.45))
-
-        let doorMaterial = SimpleMaterial(
-            color: UIColor(red: 0.45, green: 0.31, blue: 0.21, alpha: 1.0),
-            roughness: 0.45,
-            isMetallic: false
-        )
-
-        var passageMaterial = PhysicallyBasedMaterial()
-        passageMaterial.baseColor.tint = UIColor(red: 0.88, green: 0.86, blue: 0.82, alpha: 0.28)
-        passageMaterial.roughness = PhysicallyBasedMaterial.Roughness(floatLiteral: 0.8)
-        passageMaterial.blending = .transparent(opacity: .init(floatLiteral: 0.28))
-
-        for opening in snapshot.openings {
-            let material: any RealityKit.Material
-            switch opening.type {
-            case "window":
-                material = glassMaterial
-            case "opening":
-                material = passageMaterial
-            default:
-                material = doorMaterial
-            }
-            let mesh = MeshResource.generateBox(size: SIMD3<Float>(opening.width, opening.height, wallThickness + 0.02))
-            let entity = ModelEntity(mesh: mesh, materials: [material])
+        // Render any unmatched openings cleanly using perimeter-closest cutaway grouping.
+        for opening in orphanOpenings {
+            let localZWorld = SIMD2<Float>(sin(opening.yaw), cos(opening.yaw))
+            let toCenter = SIMD2<Float>(centerX - opening.centerX, centerZ - opening.centerZ)
+            let inwardSign: Float = simd_dot(localZWorld, toCenter) >= 0 ? 1.0 : -1.0
+            let entity = buildDetailedOpeningEntity(
+                type: opening.type,
+                width: opening.width,
+                height: opening.height,
+                wallThickness: wallThickness + 0.16,
+                inwardSign: inwardSign
+            )
             entity.position = SIMD3<Float>(opening.centerX, opening.bottomY + opening.height / 2.0, opening.centerZ)
             entity.orientation = simd_quatf(angle: opening.yaw, axis: SIMD3<Float>(0, 1, 0))
 
             let relX = opening.centerX - centerX
             let relZ = opening.centerZ - centerZ
-            if abs(relZ) >= abs(relX) {
-                if relZ < 0 { backGroup.addChild(entity) } else { frontGroup.addChild(entity) }
+            if abs(relZ) / max(roomL, 0.1) >= abs(relX) / max(roomW, 0.1) {
+                if relZ <= 0 { backGroup.addChild(entity) } else { frontGroup.addChild(entity) }
             } else {
-                if relX < 0 { leftGroup.addChild(entity) } else { rightGroup.addChild(entity) }
+                if relX <= 0 { leftGroup.addChild(entity) } else { rightGroup.addChild(entity) }
             }
         }
 
@@ -217,6 +360,277 @@ public struct ProceduralRoomShellBuilder {
         shell.addChild(leftGroup)
         shell.addChild(rightGroup)
         return shell
+    }
+
+    // MARK: - Architectural Window, Door & Opening Assemblies
+
+    private static func openingPart(
+        _ size: SIMD3<Float>,
+        at position: SIMD3<Float>,
+        material: any RealityKit.Material,
+        radius: Float = 0.004
+    ) -> ModelEntity {
+        let clamped = SIMD3<Float>(max(0.004, size.x), max(0.004, size.y), max(0.004, size.z))
+        let r = min(radius, min(clamped.x, min(clamped.y, clamped.z)) * 0.45)
+        let mesh = MeshResource.generateBox(size: clamped, cornerRadius: r)
+        let entity = ModelEntity(mesh: mesh, materials: [material])
+        entity.position = position
+        return entity
+    }
+
+    private static func buildDetailedOpeningEntity(
+        type: String,
+        width: Float,
+        height: Float,
+        wallThickness: Float,
+        inwardSign: Float
+    ) -> Entity {
+        switch type {
+        case "window":
+            return buildDetailedWindow(width: width, height: height, wallThickness: wallThickness, inwardSign: inwardSign)
+        case "opening":
+            return buildDetailedPassage(width: width, height: height, wallThickness: wallThickness)
+        default:
+            if width >= 1.20 {
+                return buildDetailedSlidingGlassDoor(width: width, height: height, wallThickness: wallThickness)
+            }
+            return buildDetailedDoor(width: width, height: height, wallThickness: wallThickness, inwardSign: inwardSign)
+        }
+    }
+
+    private static func buildDetailedWindow(
+        width w: Float,
+        height h: Float,
+        wallThickness: Float,
+        inwardSign: Float
+    ) -> Entity {
+        let window = Entity()
+        window.name = "ScannedWindow"
+
+        let frameMat = SimpleMaterial(
+            color: UIColor(red: 0.16, green: 0.17, blue: 0.19, alpha: 1.0),
+            roughness: 0.35,
+            isMetallic: true
+        )
+        let sillMat = SimpleMaterial(
+            color: UIColor(red: 0.96, green: 0.96, blue: 0.94, alpha: 1.0),
+            roughness: 0.28,
+            isMetallic: false
+        )
+        var glassMat = PhysicallyBasedMaterial()
+        glassMat.baseColor.tint = UIColor(red: 0.48, green: 0.75, blue: 0.95, alpha: 0.42)
+        glassMat.roughness = PhysicallyBasedMaterial.Roughness(floatLiteral: 0.06)
+        glassMat.metallic = PhysicallyBasedMaterial.Metallic(floatLiteral: 0.15)
+        glassMat.blending = .transparent(opacity: .init(floatLiteral: 0.42))
+
+        let outerT: Float = min(0.055, min(w, h) * 0.15)
+        let frameDepth = wallThickness + 0.036
+
+        // Perimeter frame proud of both wall faces so the window stands out clearly from drywall.
+        window.addChild(openingPart([w + outerT, outerT, frameDepth], at: [0, h / 2.0 - outerT / 2.0, 0], material: frameMat))
+        window.addChild(openingPart([w + outerT, outerT, frameDepth], at: [0, -h / 2.0 + outerT / 2.0, 0], material: frameMat))
+        window.addChild(openingPart([outerT, max(0.05, h - outerT * 2), frameDepth], at: [-w / 2.0 + outerT / 2.0, 0, 0], material: frameMat))
+        window.addChild(openingPart([outerT, max(0.05, h - outerT * 2), frameDepth], at: [w / 2.0 - outerT / 2.0, 0, 0], material: frameMat))
+
+        // Projecting interior window sill ledge
+        let sillDepth = wallThickness + 0.085
+        window.addChild(openingPart(
+            [w + 0.12, 0.038, sillDepth],
+            at: [0, -h / 2.0 - 0.014, inwardSign * 0.025],
+            material: sillMat,
+            radius: 0.005
+        ))
+
+        let innerW = max(0.08, w - outerT * 2)
+        let innerH = max(0.08, h - outerT * 2)
+
+        // Vertical mullions (2 dividers for wide windows, 1 center mullion otherwise)
+        let mullionCount = w >= 1.65 ? 2 : 1
+        let mullionDepth = wallThickness * 0.55
+        for idx in 1...mullionCount {
+            let mx = -innerW / 2.0 + innerW * (Float(idx) / Float(mullionCount + 1))
+            window.addChild(openingPart([0.028, innerH, mullionDepth], at: [mx, 0, 0], material: frameMat, radius: 0.002))
+        }
+
+        // Horizontal transom bar for taller windows
+        if h >= 0.85 {
+            let transomY = -h / 2.0 + h * 0.58
+            window.addChild(openingPart([innerW, 0.026, mullionDepth], at: [0, transomY, 0], material: frameMat, radius: 0.002))
+        }
+
+        // Sky-tinted translucent glazing inside the cutout aperture
+        let glass = openingPart([innerW, innerH, 0.008], at: [0, 0, 0], material: glassMat, radius: 0.001)
+        glass.name = "WindowGlass"
+        window.addChild(glass)
+
+        return window
+    }
+
+    private static func buildDetailedDoor(
+        width w: Float,
+        height h: Float,
+        wallThickness: Float,
+        inwardSign: Float
+    ) -> Entity {
+        let door = Entity()
+        door.name = "ScannedDoor"
+
+        let jambMat = SimpleMaterial(
+            color: UIColor(red: 0.34, green: 0.22, blue: 0.14, alpha: 1.0),
+            roughness: 0.40,
+            isMetallic: false
+        )
+        let leafMat = SimpleMaterial(
+            color: UIColor(red: 0.48, green: 0.33, blue: 0.22, alpha: 1.0),
+            roughness: 0.44,
+            isMetallic: false
+        )
+        let panelInsetMat = SimpleMaterial(
+            color: UIColor(red: 0.41, green: 0.27, blue: 0.17, alpha: 1.0),
+            roughness: 0.48,
+            isMetallic: false
+        )
+        let brassMat = SimpleMaterial(
+            color: UIColor(red: 0.84, green: 0.70, blue: 0.38, alpha: 1.0),
+            roughness: 0.24,
+            isMetallic: true
+        )
+
+        let jambT: Float = min(0.06, w * 0.12)
+        let jambDepth = wallThickness + 0.036
+
+        // Jambs + header casing proud of both wall faces
+        door.addChild(openingPart([w + jambT, jambT, jambDepth], at: [0, h / 2.0 - jambT / 2.0, 0], material: jambMat))
+        door.addChild(openingPart([jambT, max(0.10, h - jambT), jambDepth], at: [-w / 2.0 + jambT / 2.0, -jambT / 2.0, 0], material: jambMat))
+        door.addChild(openingPart([jambT, max(0.10, h - jambT), jambDepth], at: [w / 2.0 - jambT / 2.0, -jambT / 2.0, 0], material: jambMat))
+
+        // Threshold sill plate
+        let leafW = max(0.14, w - jambT * 2)
+        let leafH = max(0.14, h - jambT - 0.012)
+        door.addChild(openingPart([w, 0.014, wallThickness + 0.012], at: [0, -h / 2.0 + 0.007, 0], material: jambMat, radius: 0.002))
+
+        // Solid recessed door leaf
+        let leafDepth: Float = 0.044
+        let leafCenterY: Float = -jambT / 2.0 + 0.006
+        door.addChild(openingPart([leafW, leafH, leafDepth], at: [0, leafCenterY, 0], material: leafMat, radius: 0.003))
+
+        // Architectural decorative panels on both sides of the door leaf
+        let panelW = max(0.08, leafW * 0.66)
+        let upperPanelH = leafH * 0.34
+        let lowerPanelH = leafH * 0.30
+        let upperPanelY = leafCenterY + leafH * 0.21
+        let lowerPanelY = leafCenterY - leafH * 0.22
+        for side: Float in [-1, 1] {
+            let pz = side * (leafDepth / 2.0 + 0.003)
+            door.addChild(openingPart([panelW, upperPanelH, 0.008], at: [0, upperPanelY, pz], material: panelInsetMat, radius: 0.002))
+            door.addChild(openingPart([panelW, lowerPanelH, 0.008], at: [0, lowerPanelY, pz], material: panelInsetMat, radius: 0.002))
+        }
+
+        // Brushed brass lever door handles + backplates on both faces
+        let handleY = -h / 2.0 + min(0.98, h * 0.46)
+        let handleX = leafW / 2.0 - min(0.10, leafW * 0.16)
+        for side: Float in [-1, 1] {
+            let plateZ = side * (leafDepth / 2.0 + 0.005)
+            let stemZ = side * (leafDepth / 2.0 + 0.018)
+            let leverZ = side * (leafDepth / 2.0 + 0.032)
+            door.addChild(openingPart([0.032, 0.13, 0.008], at: [handleX, handleY, plateZ], material: brassMat, radius: 0.003))
+            door.addChild(openingPart([0.018, 0.018, 0.024], at: [handleX, handleY + 0.015, stemZ], material: brassMat, radius: 0.004))
+            door.addChild(openingPart([0.105, 0.016, 0.014], at: [handleX - 0.042, handleY + 0.015, leverZ], material: brassMat, radius: 0.004))
+        }
+
+        return door
+    }
+
+    private static func buildDetailedSlidingGlassDoor(width w: Float, height h: Float, wallThickness: Float) -> Entity {
+        let door = Entity()
+        door.name = "ScannedSlidingGlassDoor"
+
+        let frameMat = SimpleMaterial(
+            color: UIColor(red: 0.16, green: 0.17, blue: 0.19, alpha: 1.0),
+            roughness: 0.35,
+            isMetallic: true
+        )
+        let trackMat = SimpleMaterial(
+            color: UIColor(red: 0.78, green: 0.80, blue: 0.82, alpha: 1.0),
+            roughness: 0.25,
+            isMetallic: true
+        )
+        var glassMat = PhysicallyBasedMaterial()
+        glassMat.baseColor.tint = UIColor(red: 0.48, green: 0.75, blue: 0.95, alpha: 0.42)
+        glassMat.roughness = PhysicallyBasedMaterial.Roughness(floatLiteral: 0.06)
+        glassMat.metallic = PhysicallyBasedMaterial.Metallic(floatLiteral: 0.15)
+        glassMat.blending = .transparent(opacity: .init(floatLiteral: 0.42))
+
+        let outerT: Float = min(0.055, min(w, h) * 0.12)
+        let frameDepth = wallThickness + 0.036
+
+        // Outer charcoal perimeter frame (header + left/right jambs) & floor sill track
+        door.addChild(openingPart([w + outerT, outerT, frameDepth], at: [0, h / 2.0 - outerT / 2.0, 0], material: frameMat))
+        door.addChild(openingPart([outerT, max(0.10, h - outerT), frameDepth], at: [-w / 2.0 + outerT / 2.0, -outerT / 2.0, 0], material: frameMat))
+        door.addChild(openingPart([outerT, max(0.10, h - outerT), frameDepth], at: [w / 2.0 - outerT / 2.0, -outerT / 2.0, 0], material: frameMat))
+        door.addChild(openingPart([w, 0.018, wallThickness + 0.03], at: [0, -h / 2.0 + 0.009, 0], material: trackMat, radius: 0.002))
+
+        // Two offset overlapping sliding glass panels
+        let innerW = max(0.20, w - outerT * 2)
+        let innerH = max(0.20, h - outerT - 0.018)
+        let panelOverlap: Float = 0.03
+        let panelW = innerW / 2.0 + panelOverlap / 2.0
+        let panelCenterY: Float = -outerT / 2.0 + 0.009
+        let stileT: Float = 0.04
+        let sashDepth: Float = 0.026
+
+        let panels: [(centerX: Float, offsetZ: Float)] = [
+            (-innerW / 4.0 + panelOverlap / 4.0, -0.018),
+            (innerW / 4.0 - panelOverlap / 4.0, 0.018)
+        ]
+
+        for panel in panels {
+            door.addChild(openingPart([panelW, stileT, sashDepth], at: [panel.centerX, panelCenterY + innerH / 2.0 - stileT / 2.0, panel.offsetZ], material: frameMat, radius: 0.002))
+            door.addChild(openingPart([panelW, stileT, sashDepth], at: [panel.centerX, panelCenterY - innerH / 2.0 + stileT / 2.0, panel.offsetZ], material: frameMat, radius: 0.002))
+            door.addChild(openingPart([stileT, innerH, sashDepth], at: [panel.centerX - panelW / 2.0 + stileT / 2.0, panelCenterY, panel.offsetZ], material: frameMat, radius: 0.002))
+            door.addChild(openingPart([stileT, innerH, sashDepth], at: [panel.centerX + panelW / 2.0 - stileT / 2.0, panelCenterY, panel.offsetZ], material: frameMat, radius: 0.002))
+
+            let glass = openingPart(
+                [max(0.05, panelW - stileT * 2), max(0.05, innerH - stileT * 2), 0.008],
+                at: [panel.centerX, panelCenterY, panel.offsetZ],
+                material: glassMat,
+                radius: 0.001
+            )
+            glass.name = "SlidingDoorGlass"
+            door.addChild(glass)
+        }
+
+        // Brushed aluminum vertical pull handles on both sides of the active center stile
+        let handleY = -h / 2.0 + min(1.02, h * 0.46)
+        let handleX: Float = 0.012
+        for side: Float in [-1, 1] {
+            door.addChild(openingPart(
+                [0.018, 0.22, 0.016],
+                at: [handleX, handleY, 0.018 + side * (sashDepth / 2.0 + 0.012)],
+                material: trackMat,
+                radius: 0.004
+            ))
+        }
+
+        return door
+    }
+
+    private static func buildDetailedPassage(width w: Float, height h: Float, wallThickness: Float) -> Entity {
+        let passage = Entity()
+        passage.name = "ScannedOpening"
+
+        let casingMat = SimpleMaterial(
+            color: UIColor(red: 0.96, green: 0.96, blue: 0.95, alpha: 1.0),
+            roughness: 0.30,
+            isMetallic: false
+        )
+        let jambT: Float = min(0.05, w * 0.10)
+        let jambDepth = wallThickness + 0.028
+
+        passage.addChild(openingPart([w + jambT, jambT, jambDepth], at: [0, h / 2.0 - jambT / 2.0, 0], material: casingMat))
+        passage.addChild(openingPart([jambT, max(0.10, h - jambT), jambDepth], at: [-w / 2.0 + jambT / 2.0, -jambT / 2.0, 0], material: casingMat))
+        passage.addChild(openingPart([jambT, max(0.10, h - jambT), jambDepth], at: [w / 2.0 - jambT / 2.0, -jambT / 2.0, 0], material: casingMat))
+        return passage
     }
 
     // MARK: - Scanned Polygon Floor Geometry
@@ -529,11 +943,6 @@ public struct ProceduralRoomShellBuilder {
         glassMaterial.roughness = PhysicallyBasedMaterial.Roughness(floatLiteral: 0.05)
         glassMaterial.metallic = PhysicallyBasedMaterial.Metallic(floatLiteral: 0.1)
         glassMaterial.blending = .transparent(opacity: .init(floatLiteral: 0.25))
-        let doorFrameMaterial = SimpleMaterial(
-            color: UIColor(red: 0.38, green: 0.26, blue: 0.18, alpha: 1.0),
-            roughness: 0.40,
-            isMetallic: false
-        )
 
         let baseboardH: Float = 0.08
         let baseboardThickness: Float = 0.015
@@ -722,15 +1131,9 @@ public struct ProceduralRoomShellBuilder {
         doorHeader.position = SIMD3<Float>(doorCenterX, doorH + (doorHeaderH / 2.0), frontWallZ)
         frontWallGroup.addChild(doorHeader)
 
-        let doorFrameMesh = MeshResource.generateBox(size: SIMD3<Float>(doorW + 0.04, doorH + 0.02, wallThickness + 0.02), cornerRadius: 0.005)
-        let doorFrame = ModelEntity(mesh: doorFrameMesh, materials: [doorFrameMaterial])
-        doorFrame.position = SIMD3<Float>(doorCenterX, (doorH + 0.02) / 2.0, frontWallZ)
-        frontWallGroup.addChild(doorFrame)
-
-        let doorPanelMesh = MeshResource.generateBox(size: SIMD3<Float>(doorW - 0.02, doorH - 0.02, 0.035), cornerRadius: 0.005)
-        let doorPanel = ModelEntity(mesh: doorPanelMesh, materials: [doorFrameMaterial])
-        doorPanel.position = SIMD3<Float>(doorCenterX, doorH / 2.0, frontWallZ)
-        frontWallGroup.addChild(doorPanel)
+        let doorEntity = buildDetailedDoor(width: doorW, height: doorH, wallThickness: wallThickness, inwardSign: -1.0)
+        doorEntity.position = SIMD3<Float>(doorCenterX, doorH / 2.0, frontWallZ)
+        frontWallGroup.addChild(doorEntity)
 
         shell.addChild(frontWallGroup)
 
