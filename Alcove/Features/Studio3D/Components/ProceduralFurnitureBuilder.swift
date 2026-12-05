@@ -145,8 +145,10 @@ public struct ProceduralFurnitureBuilder {
                 root.addChild(buildCoffeeTable(width: w, length: l, height: h))
             } else if has("nightstand") || l < 0.6 {
                 root.addChild(buildNightstand(width: w, length: l, height: h))
-            } else {
+            } else if has("desk") {
                 root.addChild(buildDesk(width: w, length: l, height: h))
+            } else {
+                root.addChild(buildTable(width: w, length: l, height: h))
             }
         case .seating:
             if has("ottoman") || h <= 0.52 {
@@ -171,6 +173,8 @@ public struct ProceduralFurnitureBuilder {
                 root.addChild(buildTVStand(width: w, length: l, height: h))
             } else if has("fridge", "refrigerator") {
                 root.addChild(buildFridge(width: w, length: l, height: h))
+            } else if has("dresser", "drawer", "chest", "sideboard", "credenza") || (h <= 1.05 && !has("wardrobe", "closet")) {
+                root.addChild(buildLowDresser(width: w, length: l, height: h))
             } else {
                 root.addChild(buildWardrobeCupboard(width: w, length: l, height: h))
             }
@@ -948,6 +952,74 @@ public struct ProceduralFurnitureBuilder {
             fridge.addChild(part([0.02, hh, 0.03], at: [w / 2 - 0.08, hy, l / 2 + 0.025], material: darkMetal, radius: 0.006))
         }
         return fridge
+    }
+
+    // MARK: - 16. Scanned Table (Clean Tabletop + Apron + 4 Tapered Legs)
+
+    private static func buildTable(width w: Float, length l: Float, height h: Float) -> Entity {
+        let table = Entity()
+        table.name = "Table"
+
+        let topT: Float = 0.038
+        let legH = max(0.20, h - topT)
+        table.addChild(part([w, topT, l], at: [0, h - topT / 2.0, 0], material: oakWood, radius: 0.008))
+
+        // Recessed under-top apron rails
+        let apronH: Float = 0.055
+        let apronY = h - topT - apronH / 2.0
+        table.addChild(part([max(0.1, w - 0.14), apronH, max(0.1, l - 0.14)], at: [0, apronY, 0], material: walnutWood, radius: 0.004))
+
+        let legMesh = MeshResource.generateCylinder(height: legH, radius: 0.022)
+        let insetX = max(0.05, w / 2.0 - 0.06)
+        let insetZ = max(0.05, l / 2.0 - 0.06)
+        for (x, z) in [(-insetX, -insetZ), (insetX, -insetZ), (-insetX, insetZ), (insetX, insetZ)] {
+            let leg = ModelEntity(mesh: legMesh, materials: [walnutWood])
+            leg.position = [x, legH / 2.0, z]
+            table.addChild(leg)
+        }
+        return table
+    }
+
+    // MARK: - 17. Low Dresser (Walnut/Oak Drawer Chest + Brass Pulls)
+
+    private static func buildLowDresser(width w: Float, length l: Float, height h: Float) -> Entity {
+        let dresser = Entity()
+        dresser.name = "LowDresser"
+
+        let legH: Float = min(0.10, h * 0.18)
+        let bodyH = max(0.20, h - legH)
+
+        let legMesh = MeshResource.generateCylinder(height: legH, radius: 0.02)
+        let insetX = max(0.05, w / 2.0 - 0.07)
+        let insetZ = max(0.05, l / 2.0 - 0.06)
+        for (x, z) in [(-insetX, -insetZ), (insetX, -insetZ), (-insetX, insetZ), (insetX, insetZ)] {
+            let leg = ModelEntity(mesh: legMesh, materials: [walnutWood])
+            leg.position = [x, legH / 2.0, z]
+            dresser.addChild(leg)
+        }
+
+        // Main oak cabinet body + slightly overhanging walnut top slab
+        let topT: Float = 0.024
+        dresser.addChild(part([w - 0.02, bodyH - topT, l - 0.02], at: [0, legH + (bodyH - topT) / 2.0, 0], material: oakWood, radius: 0.01))
+        dresser.addChild(part([w, topT, l], at: [0, h - topT / 2.0, 0], material: walnutWood, radius: 0.008))
+
+        // Drawer fronts & brass pulls on +Z face
+        let cols = w >= 0.85 ? 2 : 1
+        let rows = 3
+        let innerH = max(0.15, bodyH - topT - 0.04)
+        let drawerH = innerH / Float(rows) - 0.018
+        let drawerW = (w - 0.06 - Float(cols - 1) * 0.02) / Float(cols)
+        let frontZ = (l - 0.02) / 2.0 + 0.008
+
+        for row in 0..<rows {
+            let dy = legH + 0.02 + (Float(row) + 0.5) * (innerH / Float(rows))
+            for col in 0..<cols {
+                let dx = cols == 1 ? 0 : (-drawerW / 2.0 - 0.01 + Float(col) * (drawerW + 0.02))
+                dresser.addChild(part([max(0.08, drawerW), max(0.04, drawerH), 0.014], at: [dx, dy, frontZ], material: walnutWood, radius: 0.004))
+                dresser.addChild(part([min(0.12, drawerW * 0.45), 0.012, 0.014], at: [dx, dy, frontZ + 0.01], material: brushedBrass, radius: 0.002))
+            }
+        }
+        return dresser
     }
 
     // MARK: - Generic Fallback

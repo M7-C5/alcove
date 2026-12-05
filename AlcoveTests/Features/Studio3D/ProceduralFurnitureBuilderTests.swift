@@ -195,4 +195,20 @@ struct ProceduralFurnitureBuilderTests {
             #expect(partBounds.max.z < glassBounds.min.z, "Easel part must remain behind mirror glass")
         }
     }
+
+    @Test func buildsDistinctLowDresserAndPlainTableModels() {
+        let dresser = Furniture(name: "Low Dresser", category: .storage, width: 1.2, length: 0.5, height: 0.85)
+        let table = Furniture(name: "Table", category: .table, width: 1.4, length: 0.8, height: 0.75)
+
+        let dresserEntity = ProceduralFurnitureBuilder.buildDetailedEntity(for: dresser)
+        let tableEntity = ProceduralFurnitureBuilder.buildDetailedEntity(for: table)
+
+        let builtDresser = dresserEntity.findEntity(named: "LowDresser")
+        let builtTable = tableEntity.findEntity(named: "Table")
+
+        #expect(builtDresser != nil)
+        #expect((builtDresser?.children.count ?? 0) >= 10)
+        #expect(builtTable != nil)
+        #expect(tableEntity.findEntity(named: "Desk") == nil)
+    }
 }
