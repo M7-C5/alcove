@@ -57,7 +57,8 @@ public final class RoomCaptureMapper: Sendable {
                 rawCategory: obj.rawCategory,
                 width: objWidth,
                 length: objLength,
-                height: objHeight
+                height: objHeight,
+                attributes: obj.attributes
             )
 
             let furniture = Furniture(
@@ -103,7 +104,8 @@ public final class RoomCaptureMapper: Sendable {
         rawCategory: String,
         width: Double,
         length: Double,
-        height: Double
+        height: Double,
+        attributes: [String] = []
     ) -> (category: FurnitureCategory, name: String) {
         switch rawCategory.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "bed":
@@ -111,6 +113,9 @@ public final class RoomCaptureMapper: Sendable {
         case "desk":
             return (.table, "Work Desk")
         case "table":
+            if attributes.contains("table:coffee") {
+                return (.table, "Coffee Table")
+            }
             if max(width, length) <= 0.65 {
                 return (.table, "Nightstand")
             }
@@ -119,17 +124,26 @@ public final class RoomCaptureMapper: Sendable {
             }
             return (.table, "Table")
         case "chair":
+            if attributes.contains("chair:swivel") {
+                return (.seating, "Desk Chair")
+            }
+            if attributes.contains("chairArm:missing") && max(width, length) >= 0.72 {
+                return (.seating, "Accent Chair")
+            }
             if max(width, length) >= 0.75 {
                 return (.seating, "Armchair")
             }
             return (.seating, "Chair")
         case "sofa":
+            if attributes.contains("sofa:singleSeat") {
+                return (.seating, "Armchair")
+            }
             let span = max(width, length)
             if span < 1.15 { return (.seating, "Armchair") }
             if span < 1.85 { return (.seating, "2-Seater Sofa") }
             return (.seating, "3-Seater Sofa")
         case "storage", "closet":
-            if min(width, length) <= 0.42 && height >= 1.25 {
+            if attributes.contains("storage:shelf") || (min(width, length) <= 0.42 && height >= 1.25) {
                 return (.storage, "Bookshelf")
             }
             if height <= 1.05 {

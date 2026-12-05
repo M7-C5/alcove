@@ -54,13 +54,27 @@ public struct ScannedOpeningPayload: Sendable {
     public let position: SIMD3<Float>
     public let dimensions: SIMD3<Float>
     public let rotationYaw: Float
+    public let parentWallID: UUID?
 
-    public init(type: String, position: SIMD3<Float>, dimensions: SIMD3<Float>, rotationYaw: Float = 0.0) {
+    public init(
+        type: String,
+        position: SIMD3<Float>,
+        dimensions: SIMD3<Float>,
+        rotationYaw: Float = 0.0,
+        parentWallID: UUID? = nil
+    ) {
         self.type = type
         self.position = position
         self.dimensions = dimensions
         self.rotationYaw = rotationYaw
+        self.parentWallID = parentWallID
     }
+}
+
+public enum ScannedObjectConfidence: String, Codable, Sendable, Equatable {
+    case high
+    case medium
+    case low
 }
 
 public struct ScannedObjectPayload: Sendable {
@@ -68,17 +82,23 @@ public struct ScannedObjectPayload: Sendable {
     public let position: SIMD3<Float>
     public let dimensions: SIMD3<Float>
     public let rotationYaw: Float
+    public let confidence: ScannedObjectConfidence
+    public let attributes: [String]
 
     public init(
         rawCategory: String,
         position: SIMD3<Float>,
         dimensions: SIMD3<Float>,
-        rotationYaw: Float
+        rotationYaw: Float,
+        confidence: ScannedObjectConfidence = .medium,
+        attributes: [String] = []
     ) {
         self.rawCategory = rawCategory
         self.position = position
         self.dimensions = dimensions
         self.rotationYaw = rotationYaw
+        self.confidence = confidence
+        self.attributes = attributes
     }
 }
 
@@ -116,13 +136,22 @@ public struct CapturedRoomPayload: Sendable {
 /// Scan-local projection data used to draw the captured room walls, openings, and objects 1:1.
 nonisolated public struct RoomPlanSnapshot: Codable, Sendable, Hashable {
     nonisolated public struct WallSegment: Codable, Sendable, Hashable {
+        public let id: UUID?
         public let startX: Float
         public let startZ: Float
         public let endX: Float
         public let endZ: Float
         public let height: Float
 
-        public init(startX: Float, startZ: Float, endX: Float, endZ: Float, height: Float = 2.6) {
+        public init(
+            id: UUID? = nil,
+            startX: Float,
+            startZ: Float,
+            endX: Float,
+            endZ: Float,
+            height: Float = 2.6
+        ) {
+            self.id = id
             self.startX = startX
             self.startZ = startZ
             self.endX = endX
@@ -139,6 +168,7 @@ nonisolated public struct RoomPlanSnapshot: Codable, Sendable, Hashable {
         public let width: Float
         public let height: Float
         public let yaw: Float
+        public let parentWallID: UUID?
 
         public init(
             type: String,
@@ -147,7 +177,8 @@ nonisolated public struct RoomPlanSnapshot: Codable, Sendable, Hashable {
             bottomY: Float,
             width: Float,
             height: Float,
-            yaw: Float
+            yaw: Float,
+            parentWallID: UUID? = nil
         ) {
             self.type = type
             self.centerX = centerX
@@ -156,6 +187,7 @@ nonisolated public struct RoomPlanSnapshot: Codable, Sendable, Hashable {
             self.width = width
             self.height = height
             self.yaw = yaw
+            self.parentWallID = parentWallID
         }
     }
 
@@ -244,6 +276,7 @@ nonisolated public struct RoomPlanSnapshot: Codable, Sendable, Hashable {
                 sine: sine
             )
             return WallSegment(
+                id: wall.id,
                 startX: start.x,
                 startZ: start.y,
                 endX: end.x,
@@ -269,7 +302,8 @@ nonisolated public struct RoomPlanSnapshot: Codable, Sendable, Hashable {
                 bottomY: bottomY,
                 width: max(0.2, opening.dimensions.x),
                 height: max(0.2, opening.dimensions.y),
-                yaw: opening.rotationYaw - yaw
+                yaw: opening.rotationYaw - yaw,
+                parentWallID: opening.parentWallID
             )
         }
 

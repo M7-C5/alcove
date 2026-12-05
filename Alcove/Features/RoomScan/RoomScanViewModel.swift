@@ -272,7 +272,8 @@ public final class RoomScanViewModel {
             wallLengths.append(wall.dimensions.x)
         }
 
-        let primaryFloor = room.floors.first
+        let primaryFloor = room.floors.max { ($0.dimensions.x * $0.dimensions.y) < ($1.dimensions.x * $1.dimensions.y) }
+            ?? room.floors.first
         let floorCorners = primaryFloor?.polygonCorners ?? []
         let floorPolygonWorldPoints: [SIMD2<Float>] = {
             guard let floor = primaryFloor, floor.polygonCorners.count >= 3 else { return [] }
@@ -294,17 +295,35 @@ public final class RoomScanViewModel {
         for window in room.windows {
             let pos = SIMD3<Float>(window.transform.columns.3.x, window.transform.columns.3.y, window.transform.columns.3.z)
             let yaw = atan2(-window.transform.columns.0.z, window.transform.columns.0.x)
-            openings.append(ScannedOpeningPayload(type: "window", position: pos, dimensions: window.dimensions, rotationYaw: yaw))
+            openings.append(ScannedOpeningPayload(
+                type: "window",
+                position: pos,
+                dimensions: window.dimensions,
+                rotationYaw: yaw,
+                parentWallID: window.parentIdentifier
+            ))
         }
         for door in room.doors {
             let pos = SIMD3<Float>(door.transform.columns.3.x, door.transform.columns.3.y, door.transform.columns.3.z)
             let yaw = atan2(-door.transform.columns.0.z, door.transform.columns.0.x)
-            openings.append(ScannedOpeningPayload(type: "door", position: pos, dimensions: door.dimensions, rotationYaw: yaw))
+            openings.append(ScannedOpeningPayload(
+                type: "door",
+                position: pos,
+                dimensions: door.dimensions,
+                rotationYaw: yaw,
+                parentWallID: door.parentIdentifier
+            ))
         }
         for opening in room.openings {
             let pos = SIMD3<Float>(opening.transform.columns.3.x, opening.transform.columns.3.y, opening.transform.columns.3.z)
             let yaw = atan2(-opening.transform.columns.0.z, opening.transform.columns.0.x)
-            openings.append(ScannedOpeningPayload(type: "opening", position: pos, dimensions: opening.dimensions, rotationYaw: yaw))
+            openings.append(ScannedOpeningPayload(
+                type: "opening",
+                position: pos,
+                dimensions: opening.dimensions,
+                rotationYaw: yaw,
+                parentWallID: opening.parentIdentifier
+            ))
         }
 
         var objects: [ScannedObjectPayload] = []
@@ -312,7 +331,16 @@ public final class RoomScanViewModel {
             let pos = SIMD3<Float>(object.transform.columns.3.x, object.transform.columns.3.y, object.transform.columns.3.z)
             let yaw = atan2(-object.transform.columns.0.z, object.transform.columns.0.x)
             let cat = stringCategory(for: object.category)
-            objects.append(ScannedObjectPayload(rawCategory: cat, position: pos, dimensions: object.dimensions, rotationYaw: yaw))
+            let conf = mappedConfidence(object.confidence)
+            let attrs = extractAttributes(from: object)
+            objects.append(ScannedObjectPayload(
+                rawCategory: cat,
+                position: pos,
+                dimensions: object.dimensions,
+                rotationYaw: yaw,
+                confidence: conf,
+                attributes: attrs
+            ))
         }
 
         return CapturedRoomPayload(
@@ -325,6 +353,38 @@ public final class RoomScanViewModel {
             objects: objects,
             floorPolygonWorldPoints: floorPolygonWorldPoints
         )
+    }
+
+    private func mappedConfidence(_ confidence: CapturedRoom.Confidence) -> ScannedObjectConfidence {
+        switch confidence {
+        case .high: return .high
+        case .medium: return .medium
+        case .low: return .low
+        @unknown default: return .medium
+        }
+    }
+
+    private func extractAttributes(from object: CapturedRoom.Object) -> [String] {
+        var result: [String] = []
+        if let storageType = object.attribute(of: StorageType.self) {
+            result.append("storage:\(storageType.rawValue)")
+        }
+        if let tableType = object.attribute(of: TableType.self) {
+            result.append("table:\(tableType.rawValue)")
+        }
+        if let tableShape = object.attribute(of: TableShapeType.self) {
+            result.append("tableShape:\(tableShape.rawValue)")
+        }
+        if let sofaType = object.attribute(of: SofaType.self) {
+            result.append("sofa:\(sofaType.rawValue)")
+        }
+        if let chairType = object.attribute(of: ChairType.self) {
+            result.append("chair:\(chairType.rawValue)")
+        }
+        if let chairArm = object.attribute(of: ChairArmType.self) {
+            result.append("chairArm:\(chairArm.rawValue)")
+        }
+        return result
     }
 
     private func stringCategory(for category: CapturedRoom.Object.Category) -> String {
