@@ -27,8 +27,9 @@ public final class DashboardViewModel {
 
     public func seedInitialDataIfNeeded(rooms: [Room], modelContext: ModelContext, force: Bool = false) {
         if rooms.isEmpty || force {
-            let sample = SampleData.createStarterRoom()
-            modelContext.insert(sample)
+            for sample in SampleData.createBoothShowcaseRooms() {
+                modelContext.insert(sample)
+            }
         }
     }
 

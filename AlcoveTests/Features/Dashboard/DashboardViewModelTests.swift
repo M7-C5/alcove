@@ -78,8 +78,15 @@ struct DashboardViewModelTests {
 
         let descriptor = FetchDescriptor<Room>()
         let rooms = try context.fetch(descriptor)
-        #expect(rooms.count == 1)
-        #expect(rooms.first?.name == "Sample Studio Apartment")
+        let names = Set(rooms.map(\.name))
+        #expect(rooms.count == 5)
+        #expect(names == [
+            "Sample Studio Apartment",
+            "Cozy Master Bedroom",
+            "Compact Dorm Room",
+            "Modern Living Room",
+            "Sunlit Studio Loft"
+        ])
     }
 
     @Test func seedInitialDataWhenAlreadyPopulated() throws {
